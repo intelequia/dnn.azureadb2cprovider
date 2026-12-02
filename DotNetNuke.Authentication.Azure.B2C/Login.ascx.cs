@@ -88,36 +88,38 @@ namespace DotNetNuke.Authentication.Azure.B2C
         private void loginButton_Click(object sender, EventArgs e)
         {
             _logger.Debug($"Login.loginButton_Click Start");
+            var error = Request["error"];
+            var errorDescription = Request["error_description"];
             // AADB2C90118: The user has forgotten their password ==> Login with forgot password policy
-            if (!string.IsNullOrEmpty(Request["error"]) 
-                && !string.IsNullOrEmpty(Request["error_description"]) 
-                && Request["error_description"]?.IndexOf("AADB2C90118") == -1)
+            if (!string.IsNullOrEmpty(error)
+                && !string.IsNullOrEmpty(errorDescription)
+                && errorDescription.IndexOf("AADB2C90118") == -1)
             {
                 // AADB2C90091: The user has cancelled entering self-asserted information. 
                 // User clicked on Cancel when resetting the password => Redirect to the login page
-                if (Request["error_description"]?.IndexOf("AADB2C90091") > -1)
+                if (errorDescription.IndexOf("AADB2C90091") > -1)
                 {
                     _logger.Debug($"Login.loginButton_Click: AADB2C90091: The user has cancelled entering self-asserted information. User clicked on Cancel when resetting the password => Redirect to the login page");
                     Response.Redirect(Common.Utils.GetLoginUrl(PortalSettings.Current, Request), true);
                 }
                 else
                 {
-                    var errorMessage = Localization.GetString("LoginError", LocalResourceFile);
-                    errorMessage = string.Format(errorMessage, Request["error"], Request["error_description"]);
-                    _logger.Error(errorMessage);
+                    var errorTemplate = Localization.GetString("LoginError", LocalResourceFile);
+                    _logger.Error(string.Format(errorTemplate, error, errorDescription));
                     if (string.IsNullOrEmpty(config.OnErrorUri))
                     {
+                        var errorMessage = string.Format(errorTemplate, HttpUtility.HtmlEncode(error), HttpUtility.HtmlEncode(errorDescription));
                         UI.Skins.Skin.AddModuleMessage(this, errorMessage, ModuleMessage.ModuleMessageType.RedError);
                     }
                     else
                     {
-                        Response.Redirect($"{config.OnErrorUri}?error={Request["error"]}&error_description={HttpContext.Current.Server.UrlEncode(Request["error_description"])}");
+                        Response.Redirect($"{config.OnErrorUri}?error={HttpUtility.UrlEncode(error)}&error_description={HttpUtility.UrlEncode(errorDescription)}");
                     }
                 }
             }           
             else
             {
-                if (Request["error_description"]?.IndexOf("AADB2C90118") > -1)
+                if (errorDescription?.IndexOf("AADB2C90118") > -1)
                 {
                     ((AzureClient)OAuthClient).Policy = AzureClient.PolicyEnum.PasswordResetPolicy;
                 }
