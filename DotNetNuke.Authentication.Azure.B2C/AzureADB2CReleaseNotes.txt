@@ -162,3 +162,10 @@
 	<li>Fix mapping action/add icons rendering after SvgIcons API change by @davidjrh with @Copilot in https://github.com/intelequia/dnn.azureadb2cprovider/pull/79</li>
 </ul>
 
+<p style="margin-top: 20px"><b>Version 01.09.01</b></p>
+<ul style="margin: 5px 0 0 30px">
+	<li>Security fix: encode OAuth error values for HTML in the login message and for the query string in error redirects.</li>
+	<li>Fix a null reference when creating DNN role groups during scheduled synchronization (PR #81).</li>
+	<li>Retry Microsoft Graph group reads after membership changes to reduce intermittent DNN role synchronization failures (PR #83).</li>
+</ul>
+
