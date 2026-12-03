@@ -1,5 +1,8 @@
 ﻿using DotNetNuke.Authentication.Azure.B2C.Components.Models;
+using DotNetNuke.Authentication.Azure.B2C.Data;
 using DotNetNuke.Instrumentation;
+using UserController = DotNetNuke.Entities.Users.UserController;
+using UserInfo = DotNetNuke.Entities.Users.UserInfo;
 using Microsoft.Graph;
 using Microsoft.Identity.Client;
 using System;
@@ -125,22 +128,47 @@ namespace DotNetNuke.Authentication.Azure.B2C.Components.Graph
         }
 
         /// <summary>
-        /// Gets the current user from Microsoft Graph by reading the AzureB2CUserToken cookie
-        /// from the current HTTP request context, extracting the JWT token, and querying Graph
-        /// using the user's object ID ("sub" claim).
+        /// Gets the current user from Microsoft Graph. It first reads the AzureB2CUserToken cookie
+        /// from the current HTTP request and queries Graph using the "sub" claim (B2C object ID).
+        /// The cookie only lives as long as the B2C token (60 minutes by default) while the DNN
+        /// session can last much longer, so when the cookie is missing or the lookup fails, the
+        /// user is resolved from the currently logged in DNN user instead (see <see cref="GetUserByDnnUser"/>).
         /// </summary>
         /// <returns>The Graph User for the currently authenticated user, or null if not found.</returns>
         public User GetCurrentUser()
         {
+            var httpContext = HttpContext.Current;
+            if (httpContext == null)
+            {
+                Logger.Warn("GetCurrentUser: No HTTP context available");
+                return null;
+            }
+
+            var user = GetUserFromTokenCookie(httpContext);
+            if (user != null)
+            {
+                return user;
+            }
+
+            var dnnUser = httpContext.Request.IsAuthenticated ? UserController.Instance.GetCurrentUserInfo() : null;
+            if (dnnUser == null || dnnUser.UserID <= 0)
+            {
+                Logger.Warn("GetCurrentUser: The B2C token cookie is not available and there is no authenticated DNN user");
+                return null;
+            }
+
+            user = GetUserByDnnUser(dnnUser);
+            if (user == null)
+            {
+                Logger.Warn($"GetCurrentUser: Could not find the B2C user for DNN user {dnnUser.UserID}");
+            }
+            return user;
+        }
+
+        private User GetUserFromTokenCookie(HttpContext httpContext)
+        {
             try
             {
-                var httpContext = HttpContext.Current;
-                if (httpContext == null)
-                {
-                    Logger.Debug("GetCurrentUser: No HTTP context available");
-                    return null;
-                }
-
                 var cookie = httpContext.Request.Cookies[AzureB2CUserTokenCookieName];
                 if (cookie == null || string.IsNullOrEmpty(cookie.Value))
                 {
@@ -160,26 +188,117 @@ namespace DotNetNuke.Authentication.Azure.B2C.Components.Graph
 
                 // Try to get the user by the "sub" claim (B2C object ID) 
                 var subClaim = jwt.Claims.FirstOrDefault(c => c.Type == "sub")?.Value;
-                if (!string.IsNullOrEmpty(subClaim))
+                if (string.IsNullOrEmpty(subClaim))
                 {
-                    try
-                    {
-                        return GetUser(subClaim);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Debug($"GetCurrentUser: Could not retrieve user by sub claim '{subClaim}': {ex.Message}");
-                    }
+                    Logger.Debug("GetCurrentUser: No 'sub' claim found in token");
+                    return null;
                 }
-
-                Logger.Debug("GetCurrentUser: No 'sub' claim found in token");
-                return null;
+                return GetUser(subClaim);
             }
             catch (Exception ex)
             {
-                Logger.Error($"GetCurrentUser: Error retrieving current user: {ex.Message}", ex);
+                Logger.Warn($"GetCurrentUser: Could not retrieve the user from the B2C token cookie: {ex.Message}", ex);
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Gets the B2C user linked to a DNN user created by this provider. The DNN username holds the
+        /// value of the B2C claim mapped to the DNN "Id" property (the object ID by default), optionally
+        /// prefixed with "AzureB2C-". Falls back to a lookup by email when the user can't be resolved that way.
+        /// Unlike <see cref="GetCurrentUser"/>, this doesn't depend on the request cookies, so it can be used
+        /// for any user (i.e. from order workflows, webhooks or scheduled tasks).
+        /// </summary>
+        /// <returns>The Graph User linked to the DNN user, or null if not found.</returns>
+        public User GetUserByDnnUser(UserInfo userInfo)
+        {
+            if (userInfo == null)
+            {
+                throw new ArgumentNullException(nameof(userInfo));
+            }
+
+            var settings = new AzureConfig(AzureConfig.ServiceName, userInfo.PortalID);
+            var userPrefix = $"{AzureConfig.ServiceName}-";
+            var username = userInfo.Username ?? "";
+            if (settings.UsernamePrefixEnabled)
+            {
+                username = username.StartsWith(userPrefix, StringComparison.OrdinalIgnoreCase)
+                    ? username.Substring(userPrefix.Length)
+                    : "";   // Not a B2C user, try by email below
+            }
+
+            User user = null;
+            if (!string.IsNullOrEmpty(username))
+            {
+                try
+                {
+                    user = GetUserByIdClaimValue(settings, username);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"GetUserByDnnUser: Could not retrieve the B2C user for DNN user {userInfo.UserID} by username: {ex.Message}", ex);
+                }
+            }
+
+            if (user == null && !string.IsNullOrEmpty(userInfo.Email))
+            {
+                user = GetUserByEmail(userInfo.Email, GetIssuerTenantName(settings));
+            }
+            return user;
+        }
+
+        private User GetUserByIdClaimValue(AzureConfig settings, string value)
+        {
+            var idUserMapping = UserMappingsRepository.Instance.GetUserMapping("Id", settings.UseGlobalSettings ? -1 : settings.PortalID);
+            var claimName = string.IsNullOrEmpty(idUserMapping?.B2cClaimName) ? "sub" : idUserMapping.B2cClaimName;
+            switch (claimName.ToLowerInvariant())
+            {
+                case "sub":
+                case "oid":
+                    if (!Guid.TryParse(value, out _))
+                    {
+                        return null;
+                    }
+                    try
+                    {
+                        return GetUser(value);
+                    }
+                    catch (ServiceException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+                    {
+                        return null;
+                    }
+                case "emails":
+                case "email":
+                case "mail":
+                    return GetUserByEmail(value, GetIssuerTenantName(settings));
+                default:
+                    var attributeName = idUserMapping.GetB2cCustomAttributeName(settings.PortalID);
+                    if (string.IsNullOrEmpty(attributeName))
+                    {
+                        return null;
+                    }
+                    var graphClient = GetGraphClient();
+                    return graphClient.Users
+                        .Request()
+                        .Filter($"{attributeName} eq '{value.Replace("'", "''")}'")
+                        .Select($"{UserMembersToRetrieve},{GetCustomUserExtensions()}")
+                        .GetSync()?
+                        .FirstOrDefault();
+            }
+        }
+
+        private static string GetIssuerTenantName(AzureConfig settings)
+        {
+            var tenantName = ConfigurationManager.AppSettings["AzureADB2C.TenantName"];
+            if (string.IsNullOrEmpty(tenantName))
+            {
+                tenantName = settings.TenantName;
+            }
+            if (!string.IsNullOrEmpty(tenantName) && !tenantName.Contains("."))
+            {
+                tenantName += ".onmicrosoft.com";
+            }
+            return tenantName;
         }
 
         public User GetUserByEmail(string email)
